@@ -1,0 +1,1145 @@
+#!/usr/bin/python3
+"""monitor-align - line monitors up by their real, physical size.
+
+A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It draws
+real-world rulers on every screen, lets you slide them until they line up
+across the bezels, then writes a matching layout into the display settings.
+Nothing keeps running afterwards.
+"""
+
+import argparse
+import glob
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+APP = "monitor-align"
+CONF_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), APP)
+CONF_FILE = os.path.join(CONF_DIR, "config.json")
+AUTOSTART = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "autostart", APP + ".desktop")
+SELF = os.path.realpath(__file__)
+
+GUIDE = """\
+monitor-align - make the mouse cross between monitors where you expect it to
+============================================================================
+
+WHY
+  The desktop glues monitors together pixel-to-pixel. If two monitors have a
+  different pixel density (DPI), or one simply sits higher on the desk, the
+  pointer jumps up or down when it crosses the bezel. This tool measures the
+  real-world arrangement and sets the display layout to match it.
+
+QUICK START
+  1. Put the monitors in the right order in the normal Display settings
+     (which one is left, right, above, below). Rough is fine.
+  2. Run:   monitor-align ruler
+     Every screen shows rulers in real centimetres plus blue guide lines
+     every 5 cm.
+  3. Click a screen (or press Tab) and slide its ruler with the arrow keys
+     or by dragging, until its numbers and blue lines continue straight
+     across the bezel into the neighbouring screen.
+  4. Press M to choose the mode (see below), then Enter to apply.
+     You get 15 seconds to try the mouse; "Keep" saves it, otherwise it
+     reverts by itself.
+
+RULER KEYS
+  Tab / click      select a monitor
+  arrows / drag    slide the selected ruler 1 mm   (Shift 10 mm, Ctrl 0.1 mm)
+  C                centre the monitor on its neighbour
+  [  ]             shrink / grow the ruler if it does not match a real
+                   ruler held against the screen (fixes a wrong EDID size)
+  M                switch mode: offset only <-> uniform DPI
+  Enter            apply (with keep / revert countdown)
+  Esc or Q         quit without changing anything
+
+THE TWO MODES
+  offset   Monitors keep their native resolution, nothing is scaled, the
+           picture stays perfectly sharp. The seam is exact in the middle
+           of the shared edge and drifts slightly towards its ends when the
+           DPIs differ (status tells you by how many mm).
+           On Cinnamon and GNOME this is stored in the desktop's own
+           display settings - no autostart entry, nothing running.
+
+  scale    Like LittleBigMouse: every monitor is resampled (xrandr --scale)
+           to the DPI of the reference monitor, so one pixel is the same
+           physical size everywhere and the seam is exact along its whole
+           length. Windows also keep their physical size when dragged
+           across. Costs a little sharpness on the scaled monitors.
+           X11 only. Display settings cannot store this, so a one-shot
+           autostart entry re-applies it at login (it runs for a moment and
+           exits). If the desktop resets the layout after a monitor was
+           unplugged or woke up, run `monitor-align apply --yes`.
+
+COMMANDS
+  monitor-align status            show monitors, DPI, seams and what each
+                                  mode would do (changes nothing)
+  monitor-align ruler             the interactive rulers
+  monitor-align apply             apply the saved layout   (--mode, --yes,
+                                  --reference NAME, --dry-run)
+  monitor-align set NAME ...      set values by hand:
+                                    --offset MM      offset to its neighbour
+                                    --diagonal IN    real diagonal in inches
+                                    --size WxH       real size in mm
+  monitor-align reset             forget everything, remove scaling and the
+                                  autostart entry
+  monitor-align install           link the script into ~/.local/bin
+  monitor-align help              this text
+
+NOTES
+  * Bezels: the pointer cannot travel through a gap, so monitors always
+    touch in the layout. Only the sideways offset matters - and that is
+    exactly what the rulers measure, bezels included.
+  * Physical sizes come from each monitor's EDID and assume square pixels.
+    TVs and projectors often report nonsense: fix with [ ] or `set`.
+  * Wayland: supported on GNOME (offset mode). Other Wayland desktops are
+    not supported - use their own display settings.
+  * Needs: xrandr (X11), python3-gi and gir1.2-gtk-3.0 - all installed by
+    default on Mint, Ubuntu and Debian desktops.
+  * Files: ~/.config/monitor-align/config.json and, in scale mode only,
+    ~/.config/autostart/monitor-align.desktop
+"""
+
+
+def die(msg, code=1):
+    print(f"{APP}: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def is_wayland():
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland" or (
+        bool(os.environ.get("WAYLAND_DISPLAY")) and not os.environ.get("DISPLAY"))
+
+
+# --------------------------------------------------------------------------
+# configuration
+# --------------------------------------------------------------------------
+
+def load_cfg():
+    try:
+        with open(CONF_FILE) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cfg(cfg):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = CONF_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONF_FILE)
+
+
+def install_autostart():
+    os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+    with open(AUTOSTART, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=monitor-align\n"
+                "Comment=Re-apply the physical monitor alignment once at login\n"
+                f'Exec="{SELF}" apply --yes --delay 3\n'
+                "NoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def remove_autostart():
+    try:
+        os.remove(AUTOSTART)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# monitors
+# --------------------------------------------------------------------------
+
+class Mon:
+    """One enabled monitor. x/y/w/h is its rectangle in the desktop layout;
+    nw/nh are its real pixels (after rotation)."""
+
+    def __init__(self, name, x, y, w, h, nw, nh, primary, raw_mm):
+        self.name, self.x, self.y, self.w, self.h = name, x, y, w, h
+        self.nw, self.nh, self.primary = nw, nh, primary
+        self.guessed = False
+        self.set_diag(math.hypot(*raw_mm) if raw_mm and min(raw_mm) > 0 else 0)
+
+    def set_diag(self, diag_mm):
+        """Physical size from the diagonal, assuming square pixels."""
+        px = math.hypot(self.nw, self.nh)
+        if diag_mm <= 0:                      # unknown: assume 96 DPI
+            diag_mm, self.guessed = px / 96 * 25.4, True
+        self.diag = diag_mm
+        self.mm_w = self.nw * diag_mm / px
+        self.mm_h = self.nh * diag_mm / px
+
+    @property
+    def dpi(self):
+        return self.nw / self.mm_w * 25.4
+
+
+RE_OUT = re.compile(r"^(\S+) connected (primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+) "
+                    r"([^(]*)\([^)]*\)(?: (\d+)mm x (\d+)mm)?")
+RE_CUR = re.compile(r"^\s+(\d+)x(\d+)\S*\s.*\*")
+
+
+def xrandr_text():
+    try:
+        r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True)
+    except FileNotFoundError:
+        die("xrandr not found - install it with: sudo apt install x11-xserver-utils")
+    if r.returncode:
+        die("xrandr failed: " + r.stderr.strip())
+    return r.stdout
+
+
+def parse_xrandr(text):
+    mons, cur, rotated = [], None, False
+    for line in text.splitlines():
+        m = RE_OUT.match(line)
+        if m:
+            w, h = int(m[3]), int(m[4])
+            words = m[7].split()
+            rotated = bool(words) and words[0] in ("left", "right")
+            raw = (int(m[8]), int(m[9])) if m[8] else None
+            cur = Mon(m[1], int(m[5]), int(m[6]), w, h, w, h, bool(m[2]), raw)
+            cur._raw, cur._native = raw, False
+            mons.append(cur)
+        elif line[:1] not in (" ", "\t"):
+            cur = None
+        elif cur and not cur._native:
+            c = RE_CUR.match(line)
+            if c:
+                nw, nh = int(c[1]), int(c[2])
+                cur.nw, cur.nh = (nh, nw) if rotated else (nw, nh)
+                cur._native = True
+                cur.set_diag(math.hypot(*cur._raw) if cur._raw and min(cur._raw) > 0 else 0)
+    return mons
+
+
+def edid_mm(connector):
+    """Physical size from the kernel's copy of the EDID (used on Wayland)."""
+    for path in glob.glob(f"/sys/class/drm/card*-{connector}/edid"):
+        try:
+            with open(path, "rb") as f:
+                e = f.read()
+        except OSError:
+            continue
+        if len(e) < 128:
+            continue
+        d = e[54:72]
+        if d[0] or d[1]:                       # first detailed timing: mm
+            w, h = d[12] | (d[14] >> 4) << 8, d[13] | (d[14] & 15) << 8
+            if w and h:
+                return (w, h)
+        if e[21] and e[22]:                    # basic block: cm
+            return (e[21] * 10, e[22] * 10)
+    return None
+
+
+class Mutter:
+    """The display-configuration D-Bus service of GNOME (Mutter) and
+    Cinnamon (Muffin). This is what the Display settings panel talks to."""
+
+    SERVICES = (("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"),
+                ("org.cinnamon.Muffin.DisplayConfig", "/org/cinnamon/Muffin/DisplayConfig"))
+
+    def __init__(self):
+        from gi.repository import Gio
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        for self.name, self.path in self.SERVICES:
+            try:
+                self.state()
+                return
+            except Exception:
+                pass
+        raise RuntimeError("no display-config service")
+
+    def call(self, method, args=None):
+        return self.bus.call_sync(self.name, self.path, self.name, method, args,
+                                  None, 0, 10000, None)
+
+    def state(self):
+        return self.call("GetCurrentState").unpack()
+
+    @staticmethod
+    def modes(monitors):
+        out = {}
+        for spec, mlist, _props in monitors:
+            for md in mlist:
+                if md[6].get("is-current"):
+                    out[spec[0]] = (md[0], md[1], md[2])
+        return out
+
+    def read(self, raw_mm):
+        _serial, monitors, logical, props = self.state()
+        modes = self.modes(monitors)
+        logical_layout = props.get("layout-mode", 1 if is_wayland() else 2) == 1
+        mons = []
+        for x, y, scale, transform, primary, lmons, _p in logical:
+            if len(lmons) != 1:
+                die("mirrored monitors are not supported - turn mirroring off first.")
+            name = lmons[0][0]
+            if name not in modes:
+                continue
+            _id, nw, nh = modes[name]
+            if transform % 2:
+                nw, nh = nh, nw
+            w, h = (round(nw / scale), round(nh / scale)) if logical_layout else (nw, nh)
+            mons.append(Mon(name, x, y, w, h, nw, nh, primary, raw_mm(name)))
+        return mons
+
+    def apply(self, pos, method):
+        """method: 0 verify only, 1 temporary, 2 persistent (saved by the desktop)."""
+        from gi.repository import GLib
+        serial, monitors, logical, _props = self.state()
+        modes = self.modes(monitors)
+        lms = []
+        for x, y, scale, transform, primary, lmons, _p in logical:
+            nx, ny = pos.get(lmons[0][0], (x, y))
+            lms.append((nx, ny, scale, transform, primary,
+                        [(c[0], modes[c[0]][0], {}) for c in lmons]))
+        self.call("ApplyMonitorsConfig",
+                  GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, method, lms, {})))
+
+
+_mutter = False
+
+
+def get_mutter():
+    global _mutter
+    if _mutter is False:
+        try:
+            _mutter = Mutter()
+        except Exception:
+            _mutter = None
+    return _mutter
+
+
+def read_monitors(cfg):
+    if is_wayland():
+        mut = get_mutter()
+        if not mut:
+            die("on Wayland only GNOME is supported (no Mutter display service found).\n"
+                "Use your desktop's display settings, or log in to an X11/Xorg session.")
+        mons = mut.read(edid_mm)
+    else:
+        mons = parse_xrandr(xrandr_text())
+    if not mons:
+        die("no enabled monitors found.")
+    for m in mons:
+        d = cfg.get("sizes", {}).get(m.name)
+        if d:
+            m.guessed = False
+            m.set_diag(float(d))
+    rects = {}
+    for m in mons:
+        if rects.setdefault((m.x, m.y), m) is not m:
+            die("mirrored monitors are not supported - turn mirroring off first.")
+    return mons
+
+
+# --------------------------------------------------------------------------
+# the physical model: a tree of monitors, each attached to one side of its
+# parent with a sideways offset in millimetres
+# --------------------------------------------------------------------------
+
+def seam_axis(m, side):
+    """(layout position, layout length, physical length) along the shared edge."""
+    if side in ("left", "right"):
+        return m.y, m.h, m.mm_h
+    return m.x, m.w, m.mm_w
+
+
+def anchor_px(off, Lp, Lc, Dp, Dc):
+    """Layout offset (child minus parent) that makes the physical middle of
+    the shared edge line up exactly."""
+    mid = (max(0.0, off) + min(Lp, off + Lc)) / 2
+    return mid * Dp - (mid - off) * Dc
+
+
+def derive_model(mons):
+    """Read the topology from the current layout and estimate the physical
+    offsets by assuming the current layout is right at each seam's middle."""
+    root = next((m for m in mons if m.primary), mons[0])
+    links, seen, queue = {}, [root], [root]
+    while queue:
+        a = queue.pop(0)
+        for b in mons:
+            if b in seen:
+                continue
+            ov_y = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
+            ov_x = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
+            if abs(b.x - (a.x + a.w)) <= 2 and ov_y > 0:
+                side = "right"
+            elif abs(b.x + b.w - a.x) <= 2 and ov_y > 0:
+                side = "left"
+            elif abs(b.y - (a.y + a.h)) <= 2 and ov_x > 0:
+                side = "below"
+            elif abs(b.y + b.h - a.y) <= 2 and ov_x > 0:
+                side = "above"
+            else:
+                continue
+            pp, pl, Lp = seam_axis(a, side)
+            cp, cl, Lc = seam_axis(b, side)
+            Dp, Dc, lo, hi = pl / Lp, cl / Lc, -1e5, 1e5
+            for _ in range(60):                # anchor_px is monotonic in off
+                mid = (lo + hi) / 2
+                if anchor_px(mid, Lp, Lc, Dp, Dc) < cp - pp:
+                    lo = mid
+                else:
+                    hi = mid
+            links[b.name] = {"parent": a.name, "side": side, "offset": round(lo, 2)}
+            seen.append(b)
+            queue.append(b)
+    if len(seen) != len(mons):
+        lost = ", ".join(m.name for m in mons if m not in seen)
+        die(f"{lost} does not touch the other monitors (or only at a corner).\n"
+            "Arrange the monitors edge to edge in the Display settings first.")
+    return {"key": sorted(m.name for m in mons), "root": root.name, "links": links}
+
+
+def load_model(mons, cfg):
+    """The saved model if it still describes this arrangement, else a fresh one."""
+    fresh = derive_model(mons)
+    saved = cfg.get("layout") or {}
+    same = (saved.get("key") == fresh["key"] and saved.get("root") == fresh["root"]
+            and all(saved.get("links", {}).get(n, {}).get(k) == l[k]
+                    for n, l in fresh["links"].items() for k in ("parent", "side")))
+    if not same:
+        return fresh, False
+    for n, l in fresh["links"].items():
+        l["offset"] = float(saved["links"][n]["offset"])
+    return fresh, True
+
+
+def phys_positions(by, model):
+    """Top-left corner of every monitor in millimetres (root at 0,0)."""
+    P, todo = {model["root"]: (0.0, 0.0)}, dict(model["links"])
+    while todo:
+        for n, l in list(todo.items()):
+            if l["parent"] not in P:
+                continue
+            px, py = P[l["parent"]]
+            p, c, off = by[l["parent"]], by[n], l["offset"]
+            P[n] = {"right": (px + p.mm_w, py + off), "left": (px - c.mm_w, py + off),
+                    "below": (px + off, py + p.mm_h), "above": (px + off, py - c.mm_h)}[l["side"]]
+            del todo[n]
+    return P
+
+
+def default_reference(mons):
+    return max(mons, key=lambda m: m.dpi).name
+
+
+def plan_layout(mons, model, mode, ref=None, native=False, foot=None):
+    """Turn the physical model into layout rectangles {name: (x, y, w, h)}.
+    native: start from unscaled pixels (undoing an earlier scale mode)."""
+    by = {m.name: m for m in mons}
+    if foot is None:
+        if mode == "scale":
+            r = by.get(ref) or by[default_reference(mons)]
+            D = r.nw / r.mm_w
+            foot = {m.name: (round(m.mm_w * D), round(m.mm_h * D)) for m in mons}
+        else:
+            foot = {m.name: (m.nw, m.nh) if native else (m.w, m.h) for m in mons}
+    rect, todo = {model["root"]: (0, 0)}, dict(model["links"])
+    while todo:
+        for n, l in list(todo.items()):
+            if l["parent"] not in rect:
+                continue
+            p, c = by[l["parent"]], by[n]
+            (pw, ph), (cw, ch), (px, py) = foot[p.name], foot[n], rect[p.name]
+            if l["side"] in ("left", "right"):
+                d = round(anchor_px(l["offset"], p.mm_h, c.mm_h, ph / p.mm_h, ch / c.mm_h))
+                rect[n] = (px + pw if l["side"] == "right" else px - cw, py + d)
+            else:
+                d = round(anchor_px(l["offset"], p.mm_w, c.mm_w, pw / p.mm_w, cw / c.mm_w))
+                rect[n] = (px + d, py + ph if l["side"] == "below" else py - ch)
+            del todo[n]
+    x0, y0 = min(r[0] for r in rect.values()), min(r[1] for r in rect.values())
+    plan = {n: (x - x0, y - y0) + tuple(foot[n]) for n, (x, y) in rect.items()}
+    names = list(plan)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            ax, ay, aw, ah = plan[a]
+            bx, by_, bw, bh = plan[b]
+            if ax < bx + bw and bx < ax + aw and ay < by_ + bh and by_ < ay + ah:
+                raise ValueError(f"{a} and {b} would overlap with these offsets")
+    return plan
+
+
+def seam_errors(mons, model, rects):
+    """For each seam: how far (mm) the pointer lands from where it physically
+    left, at the start / middle / end of the shared edge."""
+    by = {m.name: m for m in mons}
+    P, out = phys_positions(by, model), []
+    for n, l in model["links"].items():
+        p, c = by[l["parent"]], by[n]
+        i = 1 if l["side"] in ("left", "right") else 0
+        Lp, Lc = (p.mm_h, c.mm_h) if i else (p.mm_w, c.mm_w)
+        p0, c0 = P[p.name][i], P[n][i]
+        pp, pl = rects[p.name][i], rects[p.name][i + 2]
+        cp, cl = rects[n][i], rects[n][i + 2]
+        lo, hi = max(p0, c0), min(p0 + Lp, c0 + Lc)
+
+        def err(e):
+            return c0 + (pp + (e - p0) * pl / Lp - cp) * Lc / cl - e
+        out.append((p.name, n, l, [err(lo), err((lo + hi) / 2), err(hi)] if hi > lo else None))
+    return out
+
+
+def worst(mons, model, rects):
+    return max((abs(v) for *_x, e in seam_errors(mons, model, rects) if e for v in e), default=0.0)
+
+
+# --------------------------------------------------------------------------
+# applying a layout
+# --------------------------------------------------------------------------
+
+def fixed_scale(target, native):
+    """An xrandr scale factor (16.16 fixed point) that lands on `target` pixels."""
+    if target == native:
+        return "1"
+    return "%.8f" % (((target * 65536) // native + 0.5) / 65536)
+
+
+def xrandr_cmd(plan, mons, set_scale):
+    cmd = ["xrandr"]
+    for m in mons:
+        x, y, w, h = plan[m.name]
+        cmd += ["--output", m.name, "--pos", f"{x}x{y}"]
+        if set_scale:
+            cmd += ["--scale", f"{fixed_scale(w, m.nw)}x{fixed_scale(h, m.nh)}"]
+    return cmd
+
+
+def xrandr_apply(plan, mons, set_scale, quiet=False):
+    cmd = xrandr_cmd(plan, mons, set_scale)
+    if not quiet:
+        print("  $ " + " ".join(shlex.quote(c) for c in cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("xrandr: " + (r.stderr.strip() or "failed"))
+
+
+def ask_keep(seconds=15):
+    """Keep / revert countdown. Reverts unless the user says keep."""
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, GLib
+        if not Gtk.init_check()[0]:
+            raise RuntimeError
+    except Exception:
+        import select
+        print(f"Keep this layout? [y/N] (reverting in {seconds} s) ", end="", flush=True)
+        ok = select.select([sys.stdin], [], [], seconds)[0]
+        return bool(ok) and sys.stdin.readline().strip().lower().startswith("y")
+
+    dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
+                            text="Keep this monitor layout?")
+    dlg.add_button("Revert", Gtk.ResponseType.REJECT)
+    dlg.add_button("Keep", Gtk.ResponseType.ACCEPT)
+    dlg.set_title(APP)
+    dlg.set_keep_above(True)
+    left = [seconds]
+
+    def tick():
+        dlg.format_secondary_text(
+            "Move the mouse across the monitor edges to try it.\n"
+            f"Reverting in {left[0]} seconds.")
+        if left[0] <= 0:
+            dlg.response(Gtk.ResponseType.REJECT)
+            return False
+        left[0] -= 1
+        return True
+    tick()
+    timer = GLib.timeout_add(1000, tick)
+    keep = dlg.run() == Gtk.ResponseType.ACCEPT
+    if left[0] > 0:
+        GLib.source_remove(timer)
+    dlg.destroy()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    return keep
+
+
+def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
+    """Apply, let the user try it, then make it stick. Returns True if kept."""
+    say = (lambda *_a: None) if quiet else print
+    was_scaled = cfg.get("applied", {}).get("mode") == "scale"
+    mut = get_mutter()
+    if is_wayland() and mode == "scale":
+        raise RuntimeError("scale mode needs an X11 session; use offset mode on Wayland.")
+    # On X11 the trial always goes through xrandr: a temporary change made
+    # through the desktop's own service pops up the desktop's own
+    # "keep these settings?" dialog on top of ours.
+    use_xr = not is_wayland()
+    set_scale = mode == "scale" or was_scaled
+    plan = plan_layout(mons, model, mode, ref, native=was_scaled)
+    pos = {n: r[:2] for n, r in plan.items()}
+    before = {m.name: (m.x, m.y, m.w, m.h) for m in mons}
+
+    if use_xr:
+        xrandr_apply(plan, mons, set_scale, quiet)
+        if mode == "scale":                    # the server may round differently
+            now = {m.name: (m.w, m.h) for m in parse_xrandr(xrandr_text())}
+            if any(now.get(n) != r[2:] for n, r in plan.items()) and set(now) == set(plan):
+                plan = plan_layout(mons, model, mode, ref, foot=now)
+                pos = {n: r[:2] for n, r in plan.items()}
+                xrandr_apply(plan, mons, False, quiet)
+    else:
+        # Wayland: the desktop shows its own keep/revert dialog and stores
+        # the layout itself when the user keeps it.
+        mut.apply(pos, 1 if confirm else 2)
+        if confirm:
+            say("Answer the desktop's own \"keep these display settings?\" dialog.")
+
+    if use_xr and confirm and not ask_keep():
+        xrandr_apply(before, mons, set_scale, quiet)
+        say("Reverted - nothing was changed.")
+        return False
+
+    native_store = not use_xr
+    if use_xr and mode == "offset" and mut:
+        try:
+            time.sleep(1.5)                    # let the desktop notice the change
+            mut.apply(pos, 2)
+            native_store = True
+        except Exception as e:
+            say(f"  (could not store it in the display settings: {e})")
+    if native_store:
+        remove_autostart()
+        say("Saved in the desktop's own display settings - nothing needs to run at login.")
+    else:
+        install_autostart()
+        say(f"Saved. A one-shot login entry re-applies it: {AUTOSTART}")
+    cfg["layout"] = dict(model, mode=mode, reference=ref)
+    cfg["applied"] = {"mode": mode, "via": "display-settings" if native_store else "xrandr"}
+    save_cfg(cfg)
+    return True
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+SIDE_TEXT = {"right": "right of", "left": "left of", "below": "below", "above": "above"}
+
+
+def describe_link(name, l):
+    edge = "top" if l["side"] in ("left", "right") else "left"
+    off = l["offset"]
+    how = "level with" if abs(off) < 0.05 else (
+        f"{abs(off):.1f} mm " + (("below" if off > 0 else "above") if edge == "top"
+                                 else ("right of" if off > 0 else "left of")))
+    return f"{name} is {SIDE_TEXT[l['side']]} {l['parent']}; its {edge} edge is {how} {l['parent']}'s"
+
+
+def cmd_status(args, cfg):
+    mons = read_monitors(cfg)
+    model, saved = load_model(mons, cfg)
+    desk = os.environ.get("XDG_CURRENT_DESKTOP", "?")
+    print(f"Monitors  ({'wayland' if is_wayland() else 'x11'}, {desk})\n")
+    print(f"  {'NAME':<10} {'PIXELS':<11} {'PHYSICAL SIZE':<24} {'DPI':>6}   LAYOUT")
+    for m in mons:
+        size = f"{m.mm_w:.0f} x {m.mm_h:.0f} mm ({m.diag / 25.4:.1f}\")" + (" ?" if m.guessed else "")
+        lay = f"{m.w}x{m.h}+{m.x}+{m.y}" + ("  primary" if m.primary else "")
+        if (m.w, m.h) != (m.nw, m.nh):
+            lay += f"  (scaled x{m.w / m.nw:.3f})"
+        print(f"  {m.name:<10} {f'{m.nw}x{m.nh}':<11} {size:<24} {m.dpi:>6.1f}   {lay}")
+    if any(m.guessed for m in mons):
+        print("\n  ? = size unknown, 96 DPI assumed. Fix: monitor-align set NAME --diagonal INCHES")
+    if len(mons) < 2:
+        print("\nOnly one monitor - nothing to align.")
+        return
+
+    print("\nPhysical arrangement  (" + ("your saved measurement" if saved else
+          "ESTIMATED from the current layout - run `monitor-align ruler` to measure") + ")\n")
+    for n, l in model["links"].items():
+        print("  " + describe_link(n, l))
+
+    def show(title, rects):
+        print(f"\n{title}")
+        for p, c, _l, e in seam_errors(mons, model, rects):
+            if e is None:
+                print(f"  {p} <-> {c}: edges do not overlap physically")
+            else:
+                print(f"  {p} <-> {c}: pointer lands {e[0]:+.1f} mm off at one end, "
+                      f"{e[1]:+.1f} mm in the middle, {e[2]:+.1f} mm at the other end")
+
+    now = {m.name: (m.x, m.y, m.w, m.h) for m in mons}
+    show("Current layout", now)
+    was_scaled = cfg.get("applied", {}).get("mode") == "scale"
+    ref = (cfg.get("layout") or {}).get("reference") or default_reference(mons)
+    for mode in ("offset", "scale"):
+        try:
+            plan = plan_layout(mons, model, mode, ref, native=was_scaled)
+        except ValueError as e:
+            print(f"\n{mode} mode: {e}")
+            continue
+        note = "sharp, no scaling" if mode == "offset" else f"uniform {next(m for m in mons if m.name == ref).dpi:.0f} DPI of {ref}"
+        show(f"With `apply --mode {mode}`  ({note})" + ("  [same as now]" if plan == now else ""), plan)
+        for m in mons:
+            x, y, w, h = plan[m.name]
+            sc = f"  scaled x{w / m.nw:.3f}" if (w, h) != (m.nw, m.nh) else ""
+            print(f"    {m.name:<10} {w}x{h}+{x}+{y}{sc}")
+    ap = cfg.get("applied")
+    print("\nSaved: " + (f"{ap['mode']} mode, stored via {ap['via']}" if ap else "nothing yet"))
+
+
+# --------------------------------------------------------------------------
+# the rulers
+# --------------------------------------------------------------------------
+
+def draw_ruler(cr, W, H, mon, origin, sel, lines):
+    """Paint one monitor: rulers on all four edges in shared physical
+    coordinates. origin = this monitor's top-left in mm."""
+    import cairo
+    k = W / mon.mm_w                           # drawing units per millimetre
+    X0, Y0 = origin
+    T = 12 * k                                 # ruler thickness
+    cr.set_source_rgb(0.075, 0.085, 0.105)
+    cr.paint()
+
+    # faint centimetre grid, stronger blue guide every 5 cm
+    for axis, start, length, limit in ((0, X0, mon.mm_w, H), (1, Y0, mon.mm_h, W)):
+        for i in range(math.ceil(start / 10), math.floor((start + length) / 10) + 1):
+            p = (i * 10 - start) * k
+            if i % 5 == 0:
+                cr.set_source_rgba(0.30, 0.76, 1.0, 0.75)
+                cr.set_line_width(max(1.5, 0.35 * k))
+            else:
+                cr.set_source_rgba(1, 1, 1, 0.07)
+                cr.set_line_width(1)
+            if axis == 0:
+                cr.move_to(p, 0), cr.line_to(p, limit)
+            else:
+                cr.move_to(0, p), cr.line_to(limit, p)
+            cr.stroke()
+
+    band = (1.0, 0.85, 0.35) if sel else (0.80, 0.82, 0.86)
+    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(max(9, 3.4 * k))
+
+    def ruler(vertical, far):
+        length, start = (H, Y0) if vertical else (W, X0)
+        cr.set_source_rgb(*band)
+        if vertical:
+            cr.rectangle(W - T if far else 0, 0, T, H)
+        else:
+            cr.rectangle(0, H - T if far else 0, W, T)
+        cr.fill()
+        cr.set_source_rgb(0.08, 0.08, 0.10)
+        edge, sign = ((W if vertical else H), -1) if far else (0, 1)
+        for i in range(math.ceil(start), math.floor(start + length / k) + 1):
+            p = (i - start) * k
+            n = 5.5 if i % 10 == 0 else 3.8 if i % 5 == 0 else 2.2
+            cr.set_line_width(max(1, (0.3 if i % 10 == 0 else 0.18) * k))
+            a, b = edge, edge + sign * n * k
+            if vertical:
+                cr.move_to(a, p), cr.line_to(b, p)
+            else:
+                cr.move_to(p, a), cr.line_to(p, b)
+            cr.stroke()
+            if i % 10 == 0:
+                txt = str(i // 10)
+                ext = cr.text_extents(txt)
+                c = edge + sign * 8.6 * k      # label centre, across the band
+                if vertical:
+                    cr.move_to(c - ext.width / 2 - ext.x_bearing, p + ext.height / 2)
+                else:
+                    cr.move_to(p - ext.width / 2 - ext.x_bearing, c + ext.height / 2)
+                cr.show_text(txt)
+
+    ruler(False, False), ruler(False, True), ruler(True, False), ruler(True, True)
+
+    # information panel
+    fs = max(12.0, min(21.0, W / 85))
+    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+    sized = []
+    for text, scale, colour in lines:
+        cr.set_font_size(fs * scale)
+        sized.append((text, fs * scale, colour, cr.text_extents(text).x_advance))
+    pad = fs * 1.4
+    pw = min(W - 2 * T - 2 * pad, max(s[3] for s in sized) + 2 * pad)
+    ph = sum(s[1] * 1.5 for s in sized) + 2 * pad
+    px, py = (W - pw) / 2, (H - ph) / 2
+    cr.set_source_rgba(0.06, 0.07, 0.09, 0.93)
+    cr.rectangle(px, py, pw, ph)
+    cr.fill_preserve()
+    cr.set_source_rgb(*band)
+    cr.set_line_width(2 if sel else 1)
+    cr.stroke()
+    y = py + pad
+    for text, size, colour, _adv in sized:
+        y += size * 1.5
+        cr.set_font_size(size)
+        cr.set_source_rgb(*colour)
+        cr.move_to(px + pad, y - size * 0.4)
+        cr.show_text(text)
+
+
+WHITE, GREY, GOLD, BLUE, RED = (0.95, 0.95, 0.97), (0.62, 0.65, 0.70), (1.0, 0.85, 0.35), (0.45, 0.80, 1.0), (1.0, 0.5, 0.45)
+
+
+class RulerApp:
+    def __init__(self, mons, model, mode, ref, cfg, saved):
+        self.mons, self.model, self.mode, self.ref, self.cfg = mons, model, mode, ref, cfg
+        self.by = {m.name: m for m in mons}
+        self.sel = next(iter(model["links"]), model["root"])
+        self.saved, self.dirty, self.kept, self.msg = saved, False, False, ""
+        self.wins, self.drag = {}, None
+
+    # -- model ------------------------------------------------------------
+    def panel(self, m):
+        l = self.model["links"].get(m.name)
+        sel = m.name == self.sel
+        lines = [(m.name + ("   - selected" if sel else ""), 1.7, GOLD if sel else WHITE),
+                 (f"{m.nw} x {m.nh} px    {m.mm_w:.0f} x {m.mm_h:.0f} mm    "
+                  f"{m.diag / 25.4:.1f}\"    {m.dpi:.1f} DPI" + ("   (size guessed!)" if m.guessed else ""), 1, WHITE)]
+        if l:
+            lines.append((describe_link(m.name, l), 1, WHITE))
+        else:
+            lines.append(("Reference monitor - the others are measured against this one", 1, GREY))
+        try:
+            plan = plan_layout(self.mons, self.model, self.mode, self.ref,
+                               native=self.cfg.get("applied", {}).get("mode") == "scale")
+            w = worst(self.mons, self.model, plan)
+            if self.mode == "scale":
+                x = plan[m.name]
+                lines.append((f"Mode: UNIFORM DPI - this monitor renders at {x[2]} x {x[3]} "
+                              f"(x{x[2] / m.nw:.3f}), seams exact", 1, BLUE))
+            else:
+                lines.append((f"Mode: OFFSET ONLY - sharp, seams exact in the middle, "
+                              f"up to {w:.1f} mm off at the ends", 1, BLUE))
+        except ValueError as e:
+            lines.append((f"Cannot apply: {e}", 1, RED))
+        if self.msg:
+            lines.append((self.msg, 1, RED))
+        lines.append(("", 0.5, GREY))
+        if sel and l:
+            ar = "Up / Down" if l["side"] in ("left", "right") else "Left / Right"
+            lines.append((f"{ar} or drag: slide this ruler until the numbers and blue lines", 1, GOLD))
+            lines.append((f"continue straight across the bezel from {l['parent']}", 1, GOLD))
+            lines.append(("Shift = 10 mm, Ctrl = 0.1 mm        C = centre on neighbour", 1, GREY))
+        elif sel:
+            lines.append(("Press Tab or click another monitor to adjust it", 1, GOLD))
+        else:
+            lines.append(("Click here or press Tab to select this monitor", 1, GREY))
+        lines.append(("[ ] = fix ruler size against a real ruler        M = switch mode", 1, GREY))
+        lines.append(("Enter = apply        Esc = quit without changes", 1, GREY))
+        return lines
+
+    def slide(self, mm):
+        l = self.model["links"].get(self.sel)
+        if l:
+            l["offset"] = round(l["offset"] + mm, 2)
+            self.changed()
+
+    def changed(self):
+        self.dirty, self.msg = True, ""
+        for w in self.wins.values():
+            w.queue_draw()
+
+    # -- windows ----------------------------------------------------------
+    def run(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gtk, Gdk
+        self.Gtk, self.Gdk = Gtk, Gdk
+        if not Gtk.init_check()[0]:
+            die("cannot open the display.")
+        disp = Gdk.Display.get_default()
+        gmons = [disp.get_monitor(i) for i in range(disp.get_n_monitors())]
+        for m in self.mons:
+            idx = None
+            for i, g in enumerate(gmons):
+                r, s = g.get_geometry(), g.get_scale_factor()
+                if (r.x, r.y) == (m.x, m.y) or (r.x * s, r.y * s) == (m.x, m.y) or g.get_model() == m.name:
+                    idx = i
+                    break
+            if idx is None:
+                print(f"{APP}: cannot find the screen for {m.name}, skipping its ruler", file=sys.stderr)
+                continue
+            r = gmons[idx].get_geometry()
+            win = Gtk.Window(title=f"{APP} {m.name}")
+            win.set_decorated(False)
+            win.set_app_paintable(True)
+            win.set_keep_above(True)
+            win.move(r.x, r.y)
+            win.set_default_size(r.width, r.height)
+            win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                           | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+            win.connect("draw", self.on_draw, m)
+            win.connect("key-press-event", self.on_key)
+            win.connect("button-press-event", self.on_press, m)
+            win.connect("motion-notify-event", self.on_motion, m)
+            win.connect("button-release-event", lambda *_a: setattr(self, "drag", None))
+            win.connect("delete-event", lambda *_a: Gtk.main_quit())
+            win.show_all()
+            win.fullscreen_on_monitor(win.get_screen(), idx)
+            self.wins[m.name] = win
+        if not self.wins:
+            die("could not match any screen.")
+        secs = os.environ.get("MONITOR_ALIGN_AUTOQUIT")
+        if secs:
+            from gi.repository import GLib
+            GLib.timeout_add(int(float(secs) * 1000), Gtk.main_quit)
+        Gtk.main()
+
+    def on_draw(self, win, cr, m):
+        P = phys_positions(self.by, self.model)
+        draw_ruler(cr, win.get_allocated_width(), win.get_allocated_height(),
+                   m, P[m.name], m.name == self.sel, self.panel(m))
+
+    def on_press(self, win, ev, m):
+        self.sel = m.name
+        l = self.model["links"].get(m.name)
+        if l:
+            self.drag = (ev.x_root, ev.y_root, l["offset"])
+        self.changed_view()
+
+    def changed_view(self):
+        for w in self.wins.values():
+            w.queue_draw()
+
+    def on_motion(self, win, ev, m):
+        l = self.model["links"].get(m.name)
+        if not self.drag or not l or m.name != self.sel:
+            return
+        k = win.get_allocated_width() / m.mm_w
+        d = (ev.y_root - self.drag[1]) if l["side"] in ("left", "right") else (ev.x_root - self.drag[0])
+        l["offset"] = round(self.drag[2] - d / k, 2)
+        self.changed()
+
+    def on_key(self, win, ev):
+        Gdk = self.Gdk
+        key, st = ev.keyval, ev.state
+        step = 10 if st & Gdk.ModifierType.SHIFT_MASK else 0.1 if st & Gdk.ModifierType.CONTROL_MASK else 1
+        l = self.model["links"].get(self.sel)
+        vertical = bool(l) and l["side"] in ("left", "right")
+        names = [m.name for m in self.mons]
+        if key in (Gdk.KEY_Escape, Gdk.KEY_q, Gdk.KEY_Q):
+            self.Gtk.main_quit()
+        elif key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            d = -1 if key == Gdk.KEY_ISO_Left_Tab else 1
+            self.sel = names[(names.index(self.sel) + d) % len(names)]
+            self.changed_view()
+        elif key in (Gdk.KEY_Up, Gdk.KEY_Down) and vertical:
+            self.slide(step if key == Gdk.KEY_Up else -step)
+        elif key in (Gdk.KEY_Left, Gdk.KEY_Right) and l and not vertical:
+            self.slide(step if key == Gdk.KEY_Left else -step)
+        elif key in (Gdk.KEY_c, Gdk.KEY_C) and l:
+            p, c = self.by[l["parent"]], self.by[self.sel]
+            l["offset"] = round((p.mm_h - c.mm_h) / 2 if vertical else (p.mm_w - c.mm_w) / 2, 2)
+            self.changed()
+        elif key in (Gdk.KEY_bracketleft, Gdk.KEY_bracketright):
+            m = self.by[self.sel]
+            m.guessed = False
+            m.set_diag(m.diag * (1.002 if key == Gdk.KEY_bracketright else 1 / 1.002))
+            self.cfg.setdefault("sizes", {})[m.name] = round(m.diag, 2)
+            self.changed()
+        elif key in (Gdk.KEY_m, Gdk.KEY_M):
+            self.mode = "scale" if self.mode == "offset" else "offset"
+            self.changed()
+            if self.mode == "scale" and is_wayland():
+                self.mode, self.msg = "offset", "Uniform DPI mode needs an X11 session"
+        elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.apply()
+        return True
+
+    def apply(self):
+        Gtk = self.Gtk
+        for w in self.wins.values():
+            w.hide()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        try:
+            self.kept = apply_layout(self.mons, self.model, self.mode, self.ref, self.cfg)
+        except Exception as e:
+            self.msg = f"Could not apply: {e}"
+        if self.kept:
+            Gtk.main_quit()
+            return
+        for name, w in self.wins.items():
+            w.show_all()
+            w.fullscreen()
+        if not self.msg:
+            self.msg = "Reverted - adjust and press Enter to try again"
+
+
+def cmd_ruler(args, cfg):
+    try:
+        import gi  # noqa: F401
+        import cairo  # noqa: F401
+    except ImportError:
+        die("the rulers need GTK 3 for Python:\n"
+            "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0")
+    mons = read_monitors(cfg)
+    model, saved = load_model(mons, cfg)
+    lay = cfg.get("layout") or {}
+    mode = args.mode or (lay.get("mode") if saved else None) or "offset"
+    ref = args.reference or (lay.get("reference") if saved else None) or default_reference(mons)
+    if ref not in {m.name for m in mons}:
+        die(f"unknown monitor {ref!r}")
+    app = RulerApp(mons, model, mode, ref, cfg, saved)
+    app.run()
+    if app.kept:
+        print("Layout applied. Run `monitor-align ruler` again any time to check or refine it.")
+    else:
+        print("Nothing was changed.")
+
+
+# --------------------------------------------------------------------------
+# other commands
+# --------------------------------------------------------------------------
+
+def cmd_apply(args, cfg):
+    if args.delay:
+        time.sleep(args.delay)
+    mons = read_monitors(cfg)
+    model, saved = load_model(mons, cfg)
+    lay = cfg.get("layout") or {}
+    if args.yes and not saved and not args.mode:
+        print(f"{APP}: the monitor arrangement differs from the saved one - nothing applied. "
+              "Run `monitor-align ruler`.")
+        return
+    mode = args.mode or (lay.get("mode") if saved else None) or "offset"
+    ref = args.reference or (lay.get("reference") if saved else None) or default_reference(mons)
+    if ref not in {m.name for m in mons}:
+        die(f"unknown monitor {ref!r}")
+    if not saved and not args.dry_run:
+        print("No ruler measurement saved for this arrangement - using offsets estimated "
+              "from the current layout.")
+    was_scaled = cfg.get("applied", {}).get("mode") == "scale"
+    try:
+        plan = plan_layout(mons, model, mode, ref, native=was_scaled)
+    except ValueError as e:
+        die(str(e))
+    if args.dry_run:
+        for m in mons:
+            x, y, w, h = plan[m.name]
+            print(f"  {m.name:<10} {w}x{h}+{x}+{y}" + (f"  scaled x{w / m.nw:.4f}" if (w, h) != (m.nw, m.nh) else ""))
+        if not is_wayland():
+            print("  xrandr equivalent: " + " ".join(xrandr_cmd(plan, mons, mode == "scale" or was_scaled)))
+        print(f"  worst seam error: {worst(mons, model, plan):.1f} mm")
+        return
+    try:
+        apply_layout(mons, model, mode, ref, cfg, confirm=not args.yes, quiet=args.yes)
+    except Exception as e:
+        die(f"could not apply: {e}")
+
+
+def cmd_set(args, cfg):
+    mons = read_monitors(cfg)
+    by = {m.name: m for m in mons}
+    if args.name not in by:
+        die(f"unknown monitor {args.name!r}; choose from: {', '.join(by)}")
+    if args.offset is None and not args.diagonal and not args.size:
+        die("give --offset MM, --diagonal INCHES or --size WxH (mm)")
+    if args.diagonal or args.size:
+        if args.size:
+            m = re.fullmatch(r"([\d.]+)[xX]([\d.]+)", args.size)
+            if not m:
+                die("--size wants WIDTHxHEIGHT in mm, e.g. 598x336")
+            diag = math.hypot(float(m[1]), float(m[2]))
+        else:
+            diag = args.diagonal * 25.4
+        cfg.setdefault("sizes", {})[args.name] = round(diag, 2)
+        by[args.name].set_diag(diag)
+    model, _saved = load_model(mons, cfg)
+    if args.offset is not None:
+        if args.name not in model["links"]:
+            die(f"{args.name} is the reference monitor; set the offset on its neighbours.")
+        model["links"][args.name]["offset"] = args.offset
+    lay = cfg.get("layout") or {}
+    cfg["layout"] = dict(model, mode=lay.get("mode", "offset"), reference=lay.get("reference"))
+    save_cfg(cfg)
+    m = by[args.name]
+    print(f"{m.name}: {m.mm_w:.0f} x {m.mm_h:.0f} mm, {m.dpi:.1f} DPI")
+    if args.name in model["links"]:
+        print(describe_link(args.name, model["links"][args.name]))
+    print("Saved. Run `monitor-align apply` to use it.")
+
+
+def cmd_reset(args, cfg):
+    if cfg.get("applied", {}).get("mode") == "scale" and not is_wayland():
+        mons = read_monitors(cfg)
+        model, _ = load_model(mons, cfg)
+        try:
+            xrandr_apply(plan_layout(mons, model, "offset", native=True), mons, True)
+        except Exception as e:
+            print(f"{APP}: could not remove the scaling: {e}", file=sys.stderr)
+    remove_autostart()
+    try:
+        os.remove(CONF_FILE)
+        os.rmdir(CONF_DIR)
+    except OSError:
+        pass
+    print("Removed the saved measurement and the login entry. "
+          "The monitor positions stay as they are; change them in the Display settings.")
+
+
+def cmd_install(args, cfg):
+    dest = os.path.expanduser("~/.local/bin/" + APP)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.lexists(dest):
+        if os.path.realpath(dest) == SELF:
+            print(f"Already installed: {dest}")
+            return
+        die(f"{dest} already exists and is something else - not touching it.")
+    os.symlink(SELF, dest)
+    print(f"Linked {dest} -> {SELF}")
+    if os.path.dirname(dest) not in os.environ.get("PATH", "").split(os.pathsep):
+        print("Note: ~/.local/bin is not in your PATH yet (log out and in again).")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog=APP, description="Line monitors up by their real, physical size so the mouse "
+        "crosses between them seamlessly. Run `monitor-align help` for the full guide.")
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
+    sub.add_parser("status", help="show monitors, DPI, seams and what each mode would do")
+    p = sub.add_parser("ruler", help="interactive on-screen rulers (the main tool)")
+    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
+    p = sub.add_parser("apply", help="apply the saved layout")
+    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
+    p.add_argument("--yes", action="store_true", help="no keep/revert question (for login scripts)")
+    p.add_argument("--delay", type=float, default=0, metavar="SEC", help="wait before applying")
+    p.add_argument("--dry-run", action="store_true", help="only print what would be done")
+    p = sub.add_parser("set", help="set an offset or a physical size by hand")
+    p.add_argument("name", metavar="NAME")
+    p.add_argument("--offset", type=float, metavar="MM")
+    p.add_argument("--diagonal", type=float, metavar="INCHES")
+    p.add_argument("--size", metavar="WxH")
+    sub.add_parser("reset", help="forget everything, remove scaling and the login entry")
+    sub.add_parser("install", help="link the script into ~/.local/bin")
+    sub.add_parser("help", help="the full guide")
+    args = ap.parse_args()
+    if args.cmd == "help":
+        print(GUIDE)
+        return
+    cfg = load_cfg()
+    if not args.cmd:
+        cmd_status(args, cfg)
+        print("\nNext: `monitor-align ruler` to measure and align, `monitor-align help` for the guide.")
+        return
+    {"status": cmd_status, "ruler": cmd_ruler, "apply": cmd_apply, "set": cmd_set,
+     "reset": cmd_reset, "install": cmd_install}[args.cmd](args, cfg)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
