@@ -5,6 +5,25 @@ real-world rulers on every screen, you slide them until they line up across the
 bezels, and it writes a matching layout into the display settings so the mouse
 crosses between monitors where you expect. Nothing keeps running afterwards.
 
+![Three monitors showing rulers in one shared physical coordinate system](docs/ruler-layout.png)
+
+Every screen gets rulers in real centimetres, all measured from the same
+origin. Select a monitor and slide its ruler until the numbers and the blue
+5 cm lines carry straight on across the bezel:
+
+![Close-up of two rulers lined up across a bezel](docs/ruler-seam.png)
+
+Each screen also tells you what it is, how it sits relative to its neighbour,
+and which keys do what:
+
+![One screen with its ruler and information panel](docs/ruler-screen.png)
+
+*The images are rendered by the script's own drawing code and arranged by
+physical size and position; they show a 27" 1440p monitor between two 21.5"
+1080p monitors, one of them in portrait.*
+
+## Usage
+
 ```sh
 ./monitor-align status     # what you have, and how far off the seams are (read-only)
 ./monitor-align ruler      # the interactive rulers
