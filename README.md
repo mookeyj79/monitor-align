@@ -23,3 +23,7 @@ Every apply has a 15-second keep/revert countdown.
 
 Needs `xrandr`, `python3-gi`, `python3-gi-cairo` and `gir1.2-gtk-3.0`, which
 Mint, Ubuntu and Debian desktops install by default.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
